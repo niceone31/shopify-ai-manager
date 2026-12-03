@@ -72,7 +72,7 @@ All calls go to the **GraphQL Admin API** (`/admin/api/2026-10/graphql.json`). S
 
 ## Limitations
 
-- **Theme writes need a Shopify exemption** (`themeFilesUpsert`). The app falls back to a shop metafield, which needs a one-time *dynamic source* connection in the theme editor (see README §5). Heading detection picks the *first* heading on the homepage, and that works for Dawn-family and Horizon-style themes. A heavily customised theme may need the setting path configured.
+- **Homepage heading needs a Shopify exemption.** Editing theme files (`themeFilesUpsert`) is restricted to apps with an exemption from Shopify. Without it, the app saves the heading to a shop metafield and tells the user. On the Horizon theme, the editor does not offer shop metafields as a dynamic source, so the storefront heading does not change. I tested this and documented it rather than hiding it. Possible fixes: request the exemption, or store the heading in a metaobject (which Horizon does accept as a dynamic source). The heading detection itself (hero first, Liquid placeholders skipped) is covered by tests.
 - **Homepage SEO** is written to the `global.title_tag` / `global.description_tag` shop metafields, which is where Online Store → Preferences stores these values.
 - **One action per prompt.** "Rename X and set its price" needs two prompts. Multi-step plans would be a natural next step with the LLM layer.
 - **Price changes apply to every variant** when a product is referenced by title, and the preview lists each variant. Referencing a SKU changes only that variant.

@@ -135,6 +135,10 @@ class Planner:
 
     # ---- homepage
     def _plan_update_homepage_heading(self, t, p):
+        # Once the store uses the metafield approach (theme writes need an exemption), stay on it.
+        _, existing = self.shop_metafield("custom", "homepage_heading")
+        if existing:
+            return self._heading_metafield_plan(p["value"])
         theme, content = self.main_theme_index()
         header, data = split_theme_json(content)
         loc = find_heading(data)
@@ -157,7 +161,7 @@ class Planner:
             "detail": f"Section setting: {'.'.join(map(str, path))}",
         }
 
-    def _heading_metafield_plan(self, value, reason):
+    def _heading_metafield_plan(self, value, reason=None):
         shop_id, mf = self.shop_metafield("custom", "homepage_heading")
         before = mf["value"] if mf else None
         return {
@@ -166,7 +170,8 @@ class Planner:
             "op": metafield_set_op(shop_id, "custom", "homepage_heading", value, "single_line_text_field"),
             "undo": metafield_restore_op(shop_id, "custom", "homepage_heading", mf),
             "links": {"Storefront": self.c.storefront_url("/")},
-            "warnings": [reason + " Using the metafield fallback; see README to connect it in the theme editor."],
+            "warnings": [reason + " Using the metafield fallback; see README to connect it in the theme editor."]
+            if reason else [],
         }
 
     def _plan_update_homepage_seo_description(self, t, p):
@@ -519,21 +524,28 @@ def find_heading(data):
             if bid in blocks and not blocks[bid].get("disabled"):
                 yield from walk(blocks[bid], path + ["blocks", bid])
 
+    def is_hero(sid):
+        return bool(re.search(r"hero|banner|slideshow|slide|image", sections[sid].get("type", ""), re.I))
+
+    # Hero/banner sections first: that's where "the homepage heading" lives.
+    ranked = [sid for sid in order if sid in sections and is_hero(sid)] + \
+             [sid for sid in order if sid in sections and not is_hero(sid)]
     nodes = []
-    for sid in order:
-        sec = sections.get(sid)
-        if sec and not sec.get("disabled"):
+    for sid in ranked:
+        sec = sections[sid]
+        if not sec.get("disabled"):
             nodes.extend(walk(sec, ["sections", sid]))
+
+    def usable(val):  # real text, not a Liquid placeholder such as {{ closest.collection.title }}
+        return isinstance(val, str) and val.strip() and "{{" not in val and "{%" not in val
 
     for node, path in nodes:
         settings = node.get("settings") or {}
         for key in HEADING_KEYS:
-            if isinstance(settings.get(key), str) and settings[key].strip():
+            if usable(settings.get(key)):
                 return path + ["settings", key], settings[key]
-    for node, path in nodes:
-        settings = node.get("settings") or {}
         for key, val in settings.items():
-            if isinstance(val, str) and re.search(r"<h[1-3][^>]*>", val):
+            if usable(val) and re.search(r"<h[1-3][^>]*>", val):
                 return path + ["settings", key], val
     return None
 

@@ -170,13 +170,34 @@ If the instruction is not one of these, reply {"action": "unknown", "reason": "<
 Copy names and text exactly as the user wrote them."""
 
 
+class LLMError(Exception):
+    pass
+
+
+def check_llm_response(resp, name):
+    """Turn HTTP errors into short, safe messages (no URLs, no keys)."""
+    if resp.status_code == 200:
+        return
+    try:
+        detail = (resp.json().get("error") or {}).get("message", "")
+    except ValueError:
+        detail = ""
+    hints = {400: "bad request: check the model name and API key in .env",
+             401: "the API key was rejected", 403: "the API key was rejected or lacks access",
+             404: "model not found: check the model name in .env",
+             429: "rate limit or free quota reached; wait a minute and retry"}
+    msg = hints.get(resp.status_code, f"HTTP {resp.status_code}")
+    raise LLMError(f"{name} {msg}" + (f" ({detail[:120]})" if detail else ""))
+
+
 def _call_llm(prompt):
     provider = os.getenv("LLM_PROVIDER", "").lower()
     if provider == "gemini" and os.getenv("GEMINI_API_KEY"):
         model = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
         resp = requests.post(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-            params={"key": os.getenv("GEMINI_API_KEY")},
+            # key goes in a header, never in the URL (URLs end up in logs and error messages)
+            headers={"x-goog-api-key": os.getenv("GEMINI_API_KEY")},
             json={
                 "systemInstruction": {"parts": [{"text": LLM_SYSTEM}]},
                 "contents": [{"role": "user", "parts": [{"text": prompt}]}],
@@ -184,7 +205,7 @@ def _call_llm(prompt):
             },
             timeout=30,
         )
-        resp.raise_for_status()
+        check_llm_response(resp, "Gemini")
         return resp.json()["candidates"][0]["content"]["parts"][0]["text"]
     if provider == "anthropic" and os.getenv("ANTHROPIC_API_KEY"):
         resp = requests.post(
@@ -202,7 +223,7 @@ def _call_llm(prompt):
             },
             timeout=30,
         )
-        resp.raise_for_status()
+        check_llm_response(resp, "Claude")
         return resp.json()["content"][0]["text"]
     return None
 
@@ -239,8 +260,13 @@ def parse(prompt):
         return validate(intent)
     try:
         raw = _call_llm(prompt)
-    except Exception as exc:  # network / quota / bad key
-        raise ParseError(f"I couldn't match that to a known command, and the AI parser failed: {exc}")
+    except LLMError as exc:
+        raise ParseError(f"I couldn't match that to a known command, and the AI parser failed: {exc}.")
+    except requests.RequestException:
+        raise ParseError("I couldn't match that to a known command, and the AI parser couldn't be reached "
+                         "(network error). Check your internet connection.")
+    except (KeyError, IndexError, ValueError):
+        raise ParseError("The AI parser returned an unexpected response. Please rephrase.")
     if raw is None:
         raise ParseError(
             "I didn't understand that. Try something like \"Set the price of 'Herbal Face Wash' to ₹349\" "
