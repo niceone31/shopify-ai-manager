@@ -18,6 +18,21 @@ The main design decision is to **separate understanding from acting**:
 
 Because of this split, neither the parser nor an LLM can call the API directly or invent an endpoint. The worst a parsing mistake can do is produce a wrong preview, which the user sees before anything is written.
 
+## Research: technology choices
+
+| Choice | Alternatives considered | Why this one |
+|---|---|---|
+| **Shopify GraphQL Admin API** (version 2026-10) | REST Admin API | Shopify now calls REST *legacy*. New product features (variants bulk update, `productCreate` with the `product:` input, theme file management) are GraphQL-only, and one GraphQL call can fetch a product with its variants and SEO together. |
+| **Client credentials grant**, plus support for a static token | Legacy custom-app token from the admin | Since 1 January 2026, new custom apps are created in the Dev Dashboard and tokens are requested programmatically. A static `shpat_` token is still supported in case the point of contact provides one. |
+| **Python + Flask** | Node/Express, Django, FastAPI | Small, readable, and has no build step. The app only needs about six JSON routes, so a full framework would be overkill. |
+| **Plain HTML/CSS/JS frontend** | React or Next.js | One file and no build tooling, so a reviewer can run it in two commands. |
+| **`requests` directly** instead of a Shopify SDK | `ShopifyAPI` Python library | Full control over retries, rate-limit handling and error messages, and the GraphQL calls stay visible in the code for review. |
+| **Rules first, LLM as optional fallback** | LLM only | The common commands work free, offline and deterministically. The LLM covers unusual phrasing, and its output is validated so it can't trigger arbitrary API calls. |
+| **Gemini or Claude for the fallback** | OpenAI | Gemini has a free tier, which suits a demo. Both are called over plain HTTPS, so switching provider is a one-line `.env` change. |
+| **pytest with a fake Shopify** | Testing only against a live store | The tests run in under a second with no credentials, and they cover the full plan → execute → undo flow. |
+
+Sources: Shopify developer docs on the GraphQL Admin API (`themeFilesUpsert`, `productUpdate`, `productVariantsBulkUpdate`) and on the client credentials grant for Dev Dashboard apps, plus the Shopify community announcement about legacy custom apps ending on 1 January 2026.
+
 ## How prompts are parsed
 
 **Layer 1: rule engine (`parser.py`).** This is an ordered list of regular expressions, one or more per action. Rules are ordered from most to least specific, so for example *"meta description of the homepage"* is matched before the generic *"description of X"* rule. The rule engine:
@@ -66,7 +81,14 @@ All calls go to the **GraphQL Admin API** (`/admin/api/2026-10/graphql.json`). S
 
 ## Ethics and compliance
 
-The app uses only official Admin API endpoints with the narrowest scopes it needs, keeps secrets in `.env` (git-ignored), asks for confirmation before price changes and deletions, and keeps an audit log of every change.
+- **Official APIs only.** The app uses only Shopify's documented Admin API. It does no scraping and doesn't automate the admin UI, in line with Shopify's API Terms.
+- **Least privilege.** The app asks only for the scopes it uses (products, pages, themes, publications). It has no access to customers, orders or payments.
+- **Respecting rate limits.** On a THROTTLED or 429 response the app backs off and retries, instead of hammering the API.
+- **Respecting Shopify's theme policy.** Theme file writes require an exemption from Shopify. If the store refuses the write, the app does not try to get around this. It switches to a supported method (a shop metafield) and tells the user.
+- **Secrets.** Credentials live only in `.env`, which is git-ignored and never sent to the browser or the LLM.
+- **Data sent to an LLM.** Only the prompt text goes to the LLM, never store data or credentials. The LLM is off by default, and the rule engine runs fully locally.
+- **Human in control.** The app previews every change, asks for confirmation before price changes, hiding, deletion and theme edits, offers Undo, and keeps an audit log (`activity_log.jsonl`). This matters because prices and product visibility directly affect real customers.
+- **Testing on test stores.** Development and the demo use a development store, never a live merchant store.
 
 ## Possible next steps
 
