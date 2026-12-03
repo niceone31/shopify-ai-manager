@@ -263,8 +263,33 @@ def test_routes_chooser_and_photo_upload(monkeypatch):
     res = client.post("/api/execute", data={"plan_id": r["plan_id"],
                                             "image": (io.BytesIO(b"\x89PNGdata"), "glow.png", "image/png")},
                       content_type="multipart/form-data").get_json()
-    assert res["ok"] and res["entry"]["photo"] is True
+    assert res["ok"] and res["entry"]["photos"] == 1
     assert "Photo uploaded" in res["entry"]["message"]
+
+    # several photos: order is kept, first one is the cover
+    uploaded = []
+
+    def fake_post(url, data=None, files=None, timeout=None):
+        uploaded.append(files["file"][0])
+        return Ok()
+    monkeypatch.setattr(actions.requests, "post", fake_post)
+    r = client.post("/api/plan", json={"prompt": "Add a new product called 'Multi Kit' with price 599"}).get_json()
+    res = client.post("/api/execute", data={"plan_id": r["plan_id"], "images": [
+        (io.BytesIO(b"\x89PNGa"), "cover.png", "image/png"),
+        (io.BytesIO(b"\xff\xd8b"), "benefits.jpg", "image/jpeg"),
+        (io.BytesIO(b"\x89PNGc"), "ingredients.png", "image/png")]},
+        content_type="multipart/form-data").get_json()
+    assert res["ok"] and res["entry"]["photos"] == 3
+    assert uploaded == ["cover.png", "benefits.jpg", "ingredients.png"]
+    assert [m["alt"] for m in fake.created_media] == ["Multi Kit", "Multi Kit (2)", "Multi Kit (3)"]
+    assert "3 photos uploaded" in res["entry"]["message"]
+
+    # more than 8 photos is refused before anything is created
+    r = client.post("/api/plan", json={"prompt": "Add a new product called 'Too Many'"}).get_json()
+    res = client.post("/api/execute", data={"plan_id": r["plan_id"], "images": [
+        (io.BytesIO(b"\x89PNG"), f"p{i}.png", "image/png") for i in range(9)]},
+        content_type="multipart/form-data").get_json()
+    assert not res["ok"] and "up to 8" in res["error"]
 
     r = client.post("/api/plan", json={"prompt": "Add a new product called 'Bad Kit'"}).get_json()
     res = client.post("/api/execute", data={"plan_id": r["plan_id"],

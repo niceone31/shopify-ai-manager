@@ -26,6 +26,7 @@ NEEDS_CONFIRM = {"update_product_price", "delete_product", "hide_product", "upda
 
 IMAGE_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_IMAGES = 8  # per product, per request
 
 
 class AmbiguousProductError(ShopifyError):
@@ -459,11 +460,12 @@ class Planner:
             return "Price updated.", {}, None
 
         if kind == "product_create":
-            media = []
-            if op.get("image"):
-                img = op["image"]
-                media = [{"originalSource": self.upload_image(img["data"], img["filename"], img["mime"]),
-                          "mediaContentType": "IMAGE", "alt": op["title"]}]
+            # First image = cover (featured image); the rest become the product gallery, in order.
+            images = op.get("images") or ([op["image"]] if op.get("image") else [])
+            media = [{"originalSource": self.upload_image(img["data"], img["filename"], img["mime"]),
+                      "mediaContentType": "IMAGE",
+                      "alt": op["title"] if i == 0 else f"{op['title']} ({i + 1})"}
+                     for i, img in enumerate(images[:MAX_IMAGES])]
             res = self.c.mutate("""
               mutation($p: ProductCreateInput!, $m: [CreateMediaInput!]) { productCreate(product: $p, media: $m) {
                 product { id handle variants(first: 1) { nodes { id } } } userErrors { field message } } }""",
@@ -481,7 +483,9 @@ class Planner:
             note = self._publish_online_store(prod["id"]) if op.get("status", "ACTIVE") == "ACTIVE" else ""
             links = {"Admin": self.c.admin_url("products", prod["id"]),
                      "Storefront": self.c.storefront_url(f"/products/{prod['handle']}")}
-            note = (" Photo uploaded." if media else "") + note
+            if media:
+                note = (" Photo uploaded." if len(media) == 1 else
+                        f" {len(media)} photos uploaded (first one is the cover).") + note
             return "Product created." + note, links, {"type": "product_delete", "product_id": prod["id"]}
 
         if kind == "product_delete":
