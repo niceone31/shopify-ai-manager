@@ -59,6 +59,20 @@
   .links { display: flex; gap: 14px; margin-top: 10px; font-size: 14px; }
   .links a { color: var(--accent); font-weight: 600; text-decoration: none; }
   .links a:hover { text-decoration: underline; }
+  .choices { display: grid; gap: 10px; margin-top: 14px; }
+  .choice { display: flex; gap: 14px; align-items: center; padding: 10px; border: 1px solid var(--line);
+            border-radius: 10px; background: #fff; }
+  .choice:hover { border-color: var(--accent); }
+  .thumb { width: 64px; height: 64px; border-radius: 8px; object-fit: cover; background: #f0f0ec; flex: none;
+           display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 11px; }
+  .choice .info { flex: 1; min-width: 0; font-size: 13px; color: var(--muted); }
+  .choice .info b { display: block; color: var(--ink); font-size: 15px; }
+  .choice button { height: 36px; }
+  .photo { display: flex; gap: 14px; align-items: center; margin-top: 14px; padding: 12px; border: 1px dashed #c9c9c2;
+           border-radius: 10px; background: #fcfcfa; }
+  .photo .thumb { width: 72px; height: 72px; }
+  .photo label { cursor: pointer; color: var(--accent); font-weight: 600; }
+  .photo input { display: none; }
   .hist { list-style: none; margin: 0; padding: 0; }
   .hist li { padding: 12px 0; border-top: 1px solid var(--line); font-size: 14px; }
   .hist li:first-child { border-top: 0; padding-top: 0; }
@@ -147,24 +161,44 @@ function linksHtml(links) {
     `<a href="${esc(v)}" target="_blank" rel="noopener">${esc(k)} ↗</a>`).join("")}</div>` : "";
 }
 
-async function run() {
+async function run(productId) {
   const prompt = $("prompt").value.trim();
   if (!prompt) return;
   $("run").disabled = true;
   busy("Understanding your request and looking it up in Shopify…");
-  const res = await api("/api/plan", { prompt });
+  const res = await api("/api/plan", productId ? { prompt, product_id: productId } : { prompt });
   $("run").disabled = false;
+  if (res.choose) return showChooser(res);
   if (!res.ok) return fail(res.error);
   const p = res.plan;
   const head = `<h3>${esc(p.summary)}<span class="badge">${esc(ACTION_NAMES[p.action] || p.action)}</span></h3>
     <div class="meta">Parsed by ${res.intent.parser === "llm" ? "AI model" : "rule engine"}${p.detail ? " · " + esc(p.detail) : ""}</div>
     ${changesTable(p.changes)}
     ${(p.warnings || []).map(w => `<div class="warn">⚠ ${esc(w)}</div>`).join("")}`;
+  const photo = p.accepts_image ? `
+    <div class="photo">
+      <div class="thumb" id="photoThumb">No photo</div>
+      <div><label for="photoInput">📷 Add product photo</label> <span class="meta">(optional · PNG, JPG, WEBP · max 10 MB)</span>
+        <div class="meta" id="photoName"></div></div>
+      <input type="file" id="photoInput" accept="image/png,image/jpeg,image/webp,image/gif">
+    </div>` : "";
   if (p.requires_confirmation) {
-    show(`<div class="result">${head}
+    show(`<div class="result">${head}${photo}
       <div class="actions"><button class="primary" id="confirm">Confirm &amp; apply</button>
       <button class="ghost" id="cancel">Cancel</button></div></div>`);
-    $("confirm").onclick = () => execute(res.plan_id);
+    let file = null;
+    if (p.accepts_image) {
+      $("photoInput").onchange = (e) => {
+        const f = e.target.files[0];
+        if (!f) return;
+        if (f.size > 10 * 1024 * 1024) { $("photoName").textContent = "⚠ That photo is over 10 MB."; return; }
+        file = f;
+        $("photoName").textContent = f.name;
+        $("photoThumb").innerHTML = `<img class="thumb" src="${URL.createObjectURL(f)}" alt="">`;
+        document.querySelector('label[for="photoInput"]').textContent = "📷 Change photo";
+      };
+    }
+    $("confirm").onclick = () => execute(res.plan_id, file);
     $("cancel").onclick = async () => { await api("/api/cancel", { plan_id: res.plan_id });
       show(`<div class="result"><h3>Cancelled</h3><div class="meta">Nothing was changed in your store.</div></div>`); };
   } else {
@@ -172,9 +206,39 @@ async function run() {
   }
 }
 
-async function execute(planId) {
-  busy("Applying the change in Shopify…");
-  const res = await api("/api/execute", { plan_id: planId });
+function fmtDate(iso) {  // Shopify sends UTC; show it in the viewer's local time
+  const d = new Date(iso);
+  return isNaN(d) ? (iso || "—") : d.toLocaleString(undefined, { day: "numeric", month: "short",
+                                                                  hour: "2-digit", minute: "2-digit" });
+}
+
+function showChooser(res) {
+  show(`<div class="result"><h3>Which product do you mean?</h3><div class="meta">${esc(res.error)}</div>
+    <div class="choices">${res.candidates.map(c => `
+      <div class="choice">
+        ${c.image ? `<img class="thumb" src="${esc(c.image)}" alt="">` : `<div class="thumb">No photo</div>`}
+        <div class="info"><b>${esc(c.title)}</b>
+          ${esc(c.price)} · ${c.sku ? "SKU " + esc(c.sku) : "no SKU"} · ${esc(c.status)}<br>
+          Added ${esc(fmtDate(c.created))} · <a href="${esc(c.admin)}" target="_blank" rel="noopener">View in admin ↗</a></div>
+        <button class="primary" data-pick="${esc(c.id)}">Choose</button>
+      </div>`).join("")}</div>
+    <div class="actions"><button class="ghost" id="cancelPick">Cancel</button></div></div>`);
+  document.querySelectorAll("[data-pick]").forEach(b => b.onclick = () => run(b.dataset.pick));
+  $("cancelPick").onclick = () => show("");
+}
+
+async function execute(planId, file) {
+  busy(file ? "Uploading the photo and creating the product…" : "Applying the change in Shopify…");
+  let res;
+  if (file) {
+    const fd = new FormData();
+    fd.append("plan_id", planId);
+    fd.append("image", file);
+    const r = await fetch("/api/execute", { method: "POST", body: fd });
+    try { res = await r.json(); } catch { res = { ok: false, error: `Server error (${r.status})` }; }
+  } else {
+    res = await api("/api/execute", { plan_id: planId });
+  }
   if (!res.ok) return fail(res.error);
   const e = res.entry;
   show(`<div class="result success"><h3>✓ ${esc(e.summary)}</h3>
@@ -219,7 +283,7 @@ if (SR) {
   $("mic").onclick = () => { $("mic").classList.add("on"); rec.start(); };
 } else { $("mic").style.display = "none"; }
 
-$("run").onclick = run;
+$("run").onclick = () => run();
 $("prompt").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); run(); } });
 status(); loadHistory();
 </script>

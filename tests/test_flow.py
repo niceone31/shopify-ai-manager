@@ -41,6 +41,21 @@ class FakeShopify(ShopifyClient):
         if "shop {" in query:
             return {"shop": {"id": "gid://shopify/Shop/1", "name": "Demo", "myshopifyDomain": "demo-store.myshopify.com",
                              "currencyCode": "INR", "primaryDomain": {"url": ""}}}
+        if "product(id: $id)" in query:
+            return {"product": self.products.get(v["id"])}
+        if "stagedUploadsCreate" in query:
+            return {"stagedUploadsCreate": {"stagedTargets": [{"url": "https://upload.test", "resourceUrl":
+                    "https://cdn.test/photo.png", "parameters": [{"name": "key", "value": "x"}]}], "userErrors": []}}
+        if "productCreate" in query:
+            pid = f"gid://shopify/Product/{len(self.products) + 100}"
+            self.created_media = v.get("m")
+            self.products[pid] = {"id": pid, "title": v["p"]["title"], "handle": "new", "status": v["p"]["status"],
+                                  "descriptionHtml": "", "onlineStoreUrl": None, "seo": {}, "createdAt": "2026-12-03T15:59:00Z",
+                                  "variants": {"nodes": [{"id": pid + "-v", "title": "Default", "price": "0.00", "sku": None}]}}
+            return {"productCreate": {"product": {"id": pid, "handle": "new",
+                                                  "variants": {"nodes": [{"id": pid + "-v"}]}}, "userErrors": []}}
+        if "publications" in query:
+            return {"publications": {"nodes": []}}
         if "productVariants(first" in query:
             sku = v["q"].split('"')[1]
             return {"productVariants": {"nodes": [
@@ -152,3 +167,107 @@ def test_heading_helpers_horizon_style():
     assert replace_heading_text(old, "New & improved") == "<h2>New &amp; improved</h2>"
     header, parsed = split_theme_json("/* c */\n{\"a\": 1}")
     assert header.startswith("/* c */") and parsed == {"a": 1}
+
+
+def test_heading_skips_liquid_and_prefers_hero():
+    data = {"sections": {
+        "grid": {"type": "product-list", "settings": {"title": "{{ closest.collection.title }}"}},
+        "hero": {"type": "hero", "settings": {},
+                 "blocks": {"t": {"type": "text", "settings": {"text": "<h1>Browse our latest products</h1>"}}}}},
+        "order": ["grid", "hero"]}
+    path, old = find_heading(data)
+    assert old == "<h1>Browse our latest products</h1>"
+
+
+def test_heading_uses_metafield_once_in_use():
+    fake = FakeShopify()
+    fake.metafields[("custom", "homepage_heading")] = {"value": "Old sale", "type": "single_line_text_field"}
+    pl = Planner(fake)
+    plan, undo = run(pl, "Change the homepage heading to 'Summer Sale'")
+    assert plan["changes"][0]["before"] == "Old sale"
+    assert fake.metafields[("custom", "homepage_heading")]["value"] == "Summer Sale"
+    assert fake.index == INDEX  # theme untouched
+    pl.execute(undo)
+    assert fake.metafields[("custom", "homepage_heading")]["value"] == "Old sale"
+
+
+def add_duplicate(fake, title="Immunity Booster Kit"):
+    for n, price in ((2, "999.00"), (3, "1099.00")):
+        pid = f"gid://shopify/Product/{n}"
+        fake.products[pid] = {"id": pid, "title": title, "handle": f"kit-{n}", "status": "ACTIVE",
+                              "descriptionHtml": "", "onlineStoreUrl": None, "seo": {}, "createdAt": f"2026-12-03T10:2{n}:00Z",
+                              "variants": {"nodes": [{"id": f"{pid}-v", "title": "Default", "price": price, "sku": None}]}}
+
+
+def test_same_name_offers_choice_then_uses_picked_product():
+    fake = FakeShopify()
+    add_duplicate(fake)
+    pl = Planner(fake)
+    try:
+        pl.plan(parse("Set the price of 'Immunity Booster Kit' to ₹899"))
+        raise AssertionError("expected a choice")
+    except actions.AmbiguousProductError as exc:
+        assert len(exc.candidates) == 2
+        assert {c["price"] for c in exc.candidates} == {"₹999", "₹1,099"}
+    intent = parse("Set the price of 'Immunity Booster Kit' to ₹899")
+    intent["target"] = {"id": "gid://shopify/Product/3"}
+    plan = pl.plan(intent)
+    pl.execute(plan["op"])
+    assert fake.products["gid://shopify/Product/3"]["variants"]["nodes"][0]["price"] == "899.00"
+    assert fake.products["gid://shopify/Product/2"]["variants"]["nodes"][0]["price"] == "999.00"
+
+
+def test_create_with_photo(monkeypatch):
+    fake = FakeShopify()
+    pl = Planner(fake)
+
+    class Ok:
+        status_code = 204
+    monkeypatch.setattr(actions.requests, "post", lambda *a, **k: Ok())
+    plan = pl.plan(parse("Add a new product called 'Immunity Booster Kit' with price ₹999"))
+    assert plan["requires_confirmation"] and plan["accepts_image"]
+    op = dict(plan["op"], image={"data": b"\x89PNG...", "filename": "kit.png", "mime": "image/png"})
+    msg, _, undo = pl.execute(op)
+    assert "Photo uploaded" in msg
+    assert fake.created_media[0]["originalSource"] == "https://cdn.test/photo.png"
+    assert undo["type"] == "product_delete"
+
+
+def test_photo_rejects_wrong_type():
+    pl = Planner(FakeShopify())
+    try:
+        pl.upload_image(b"x", "a.pdf", "application/pdf")
+        raise AssertionError("expected an error")
+    except ShopifyError as exc:
+        assert "PNG" in str(exc)
+
+
+def test_routes_chooser_and_photo_upload(monkeypatch):
+    import io
+    import app as webapp
+    fake = FakeShopify()
+    add_duplicate(fake)
+    monkeypatch.setattr(webapp, "_planner", Planner(fake))
+    client = webapp.app.test_client()
+
+    r = client.post("/api/plan", json={"prompt": "Set the price of 'Immunity Booster Kit' to 899"}).get_json()
+    assert r["choose"] and len(r["candidates"]) == 2
+    r = client.post("/api/plan", json={"prompt": "Set the price of 'Immunity Booster Kit' to 899",
+                                       "product_id": r["candidates"][0]["id"]}).get_json()
+    assert r["ok"] and r["plan"]["requires_confirmation"]
+
+    class Ok:
+        status_code = 204
+    monkeypatch.setattr(actions.requests, "post", lambda *a, **k: Ok())
+    r = client.post("/api/plan", json={"prompt": "Add a new product called 'Glow Kit' with price 499"}).get_json()
+    res = client.post("/api/execute", data={"plan_id": r["plan_id"],
+                                            "image": (io.BytesIO(b"\x89PNGdata"), "glow.png", "image/png")},
+                      content_type="multipart/form-data").get_json()
+    assert res["ok"] and res["entry"]["photo"] is True
+    assert "Photo uploaded" in res["entry"]["message"]
+
+    r = client.post("/api/plan", json={"prompt": "Add a new product called 'Bad Kit'"}).get_json()
+    res = client.post("/api/execute", data={"plan_id": r["plan_id"],
+                                            "image": (io.BytesIO(b"%PDF"), "x.pdf", "application/pdf")},
+                      content_type="multipart/form-data").get_json()
+    assert not res["ok"] and "PNG" in res["error"]

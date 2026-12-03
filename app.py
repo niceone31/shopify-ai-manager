@@ -3,8 +3,10 @@ Flask backend for the Shopify AI Store Manager.
 
   GET  /                 the web UI
   GET  /api/status       is the store connected? (shop name, currency, parser mode)
-  POST /api/plan         {prompt}  -> parsed intent + preview of the change (nothing is written yet)
-  POST /api/execute      {plan_id} -> performs the change in Shopify
+  POST /api/plan         {prompt, product_id?} -> parsed intent + preview (nothing is written yet).
+                         If several products match, returns {choose: true, candidates: [...]};
+                         the UI then calls again with the chosen product_id.
+  POST /api/execute      {plan_id} (JSON), or multipart with plan_id + image -> performs the change
   POST /api/cancel       {plan_id}
   GET  /api/history      every executed change, newest first
   POST /api/undo         {history_id} -> reverts a change using the saved "before" values
@@ -21,7 +23,7 @@ from flask import Flask, jsonify, request, send_from_directory
 
 load_dotenv()
 
-from actions import Planner  # noqa: E402
+from actions import IMAGE_TYPES, AmbiguousProductError, Planner  # noqa: E402
 from parser import ParseError, parse  # noqa: E402
 from shopify_client import ShopifyClient, ShopifyError  # noqa: E402
 
@@ -30,6 +32,7 @@ LOG_FILE = os.path.join(BASE, "activity_log.jsonl")
 PLAN_TTL = 15 * 60  # a preview expires after 15 minutes
 
 app = Flask(__name__, static_folder="static")
+app.config["MAX_CONTENT_LENGTH"] = 11 * 1024 * 1024  # 10 MB photo + form fields
 lock = threading.Lock()
 plans = {}     # plan_id -> {"plan":..., "prompt":..., "created": ts}
 history = []   # executed changes, newest last
@@ -82,13 +85,18 @@ def status():
 
 @app.post("/api/plan")
 def plan_route():
-    prompt = (request.get_json(silent=True) or {}).get("prompt", "")
+    body = request.get_json(silent=True) or {}
+    prompt = body.get("prompt", "")
     try:
         intent = parse(prompt)
     except ParseError as exc:
         return error(str(exc))
+    if body.get("product_id") and intent["action"] != "create_product" and "page" not in intent["target"]:
+        intent["target"] = {"id": body["product_id"]}  # user picked one product from the chooser
     try:
         plan = planner().plan(intent)
+    except AmbiguousProductError as exc:
+        return jsonify({"ok": False, "choose": True, "error": str(exc), "candidates": exc.candidates})
     except ShopifyError as exc:
         return error(str(exc))
     plan_id = uuid.uuid4().hex[:12]
@@ -101,14 +109,37 @@ def plan_route():
     return jsonify({"ok": True, "plan_id": plan_id, "intent": intent, "plan": preview})
 
 
+@app.errorhandler(413)
+def too_large(_):
+    return error("The photo is larger than 10 MB. Please choose a smaller one.", 413)
+
+
 @app.post("/api/execute")
 def execute_route():
-    plan_id = (request.get_json(silent=True) or {}).get("plan_id")
+    if request.files:  # multipart: confirm + optional product photo
+        plan_id = request.form.get("plan_id")
+        upload = request.files.get("image")
+    else:
+        plan_id = (request.get_json(silent=True) or {}).get("plan_id")
+        upload = None
+    image = None
+    if upload and upload.filename:
+        if upload.mimetype not in IMAGE_TYPES:
+            return error("Only PNG, JPG, WEBP or GIF images are supported.")
+        data = upload.read()
+        if not data:
+            return error("The selected photo is empty.")
+        image = {"data": data, "mime": upload.mimetype,
+                 "filename": os.path.basename(upload.filename) or "photo" + IMAGE_TYPES[upload.mimetype]}
     with lock:
         item = plans.pop(plan_id, None)
     if not item:
         return error("This preview expired or was already used. Send the prompt again.", 404)
     plan = item["plan"]
+    if image:
+        if plan["op"]["type"] != "product_create":
+            return error("A photo can only be added when creating a product.")
+        plan["op"] = dict(plan["op"], image=image)
     try:
         message, extra_links, created_undo = planner().execute(plan["op"])
     except ShopifyError as exc:
@@ -123,9 +154,10 @@ def execute_route():
         "summary": plan["summary"],
         "changes": plan["changes"],
         "links": {**plan.get("links", {}), **extra_links},
+        "photo": bool(image),
         "message": message,
         "parser": item["intent"].get("parser"),
-        "op": plan["op"],
+        "op": {k: v for k, v in plan["op"].items() if k != "image"},
         "undo": created_undo or plan.get("undo"),
         "undone": False,
     }

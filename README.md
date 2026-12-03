@@ -7,7 +7,9 @@ through the **Shopify GraphQL Admin API**. Every change is real and persisted, s
 **Features**
 - **Plain-English prompts.** A rule engine handles all six example prompts from the brief, plus about ten more phrasings. An optional AI parser (Gemini or Claude) handles free-form wording.
 - **Preview before writing.** Each prompt is first looked up in the live store, and the UI shows a **Before → After** table built from real data.
-- **Confirmation step** for major changes: price changes, hiding or deleting a product, and edits to the homepage heading (live theme).
+- **Confirmation step** for major changes: price changes, creating, hiding or deleting a product, and edits to the homepage heading (live theme).
+- **Product photo upload:** when adding a product, attach a photo (PNG, JPG, WEBP or GIF, up to 10 MB) on the preview card before confirming.
+- **"Which one?" chooser:** if several products share a name (or a name only partly matches), the app lists them with their photo, price, SKU, status and date added, and you pick the one to change.
 - **One-click Undo** for every change, using the saved "before" values.
 - **Guardrails:** warns on price changes of ±50% or more, a price of 0, duplicate product names, and meta descriptions longer than 160 characters. Suggests close matches for typos ("Did you mean 'Herbal Face Wash'?").
 - **Deep links** to the changed object in the Shopify admin and on the storefront, for quick checks during the demo.
@@ -85,13 +87,14 @@ Click the example chips or type these prompts. After each one, click the **Admin
 |---|--------|-------------------------|
 | 1 | `Update the product title of SKU-1234 to 'Organic Green Tea — 100g'` | Products list shows the new title |
 | 2 | `Set the price of 'Herbal Face Wash' to ₹349` | Confirmation card (₹299 → ₹349, +16.7%), then the product price in the admin |
-| 3 | `Add a new product called 'Immunity Booster Kit' with price ₹999 and description 'Vitamin C, Zinc and Giloy in one daily kit'` | New product in the admin and on the storefront |
+| 3 | `Add a new product called 'Immunity Booster Kit' with price ₹999 and description 'Vitamin C, Zinc and Giloy in one daily kit'` → click **📷 Add product photo**, pick an image, **Confirm** | New product with its photo in the admin and on the storefront |
 | 4 | `Hide the product 'Old Collection Tee' from the storefront` | Status changes to Draft, and the storefront URL returns 404 |
 | 5 | `Change the meta description of the homepage to 'Ayurvedic wellness for modern India.'` | Online Store → Preferences |
 | 6 | `Change the title of the 'About Us' page to 'Our Story'` | Online Store → Pages |
 | + | Click **↶ Undo** on the price change | Price goes back to ₹299 |
 | + | `Set the price of 'Herbal Facewash' to 100` (typo) | "Did you mean 'Herbal Face Wash'?" |
 | + | `make my store look nicer` | A clear "I didn't understand" message |
+| + | Add 'Immunity Booster Kit' a second time, then `Set the price of 'Immunity Booster Kit' to ₹899` | "Which product do you mean?" with both products; pick one, and only that one changes |
 
 ## 5. Homepage heading: how it works, and its limit
 

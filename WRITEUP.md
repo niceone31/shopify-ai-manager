@@ -56,7 +56,8 @@ All calls go to the **GraphQL Admin API** (`/admin/api/2026-10/graphql.json`). S
 | Find product by title / SKU | `products(query: "title:…")`, `productVariants(query: "sku:…")` | — |
 | Rename product, update description, update product SEO | product fields | `productUpdate(product: {title / descriptionHtml / seo})` |
 | Change price | `variants { price }` | `productVariantsBulkUpdate` |
-| Create product | duplicate check via `products` | `productCreate` + `productVariantsBulkUpdate` (price) + `publishablePublish` (Online Store) |
+| Create product | duplicate check via `products` | `stagedUploadsCreate` + upload (optional photo), `productCreate` with `media`, `productVariantsBulkUpdate` (price), `publishablePublish` (Online Store) |
+| Pick one of several matches | `product(id:)` for the product the user chose | — |
 | Hide / show product | `status` | `productUpdate(status: DRAFT / ACTIVE)` |
 | Delete product | — | `productDelete` |
 | Homepage heading | `themes(roles: MAIN) { files("templates/index.json") }` | `themeFilesUpsert` (fallback: `metafieldsSet` on `custom.homepage_heading`) |
@@ -67,6 +68,8 @@ All calls go to the **GraphQL Admin API** (`/admin/api/2026-10/graphql.json`). S
 ## Error handling
 
 - **Prompt problems:** an unclear request, a missing value, or an unknown product or page. Unknown names get close-match suggestions using `difflib`.
+- **Ambiguous products:** when several products share a name or SKU, the app never guesses. It returns the candidates (photo, price, SKU, status, date added) and the user picks one. The follow-up request targets that product by its ID.
+- **Photo uploads:** the app checks the file type (PNG/JPG/WEBP/GIF) and size (max 10 MB) in the browser and again on the server before uploading.
 - **API problems:** 401 (bad token), 403 / ACCESS_DENIED (missing scope), 404 (wrong store or API version), 429 / THROTTLED (retried with exponential back-off), network errors (retried), and mutation `userErrors` (shown field by field).
 - **Stale previews:** a preview expires after 15 minutes and can only be executed once, so a double-click cannot apply a change twice.
 

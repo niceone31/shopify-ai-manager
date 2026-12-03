@@ -16,13 +16,28 @@ import html
 import json
 import re
 
+import requests
+
 from shopify_client import ShopifyError
 
 # Actions that need an explicit "Confirm" click before running.
-NEEDS_CONFIRM = {"update_product_price", "delete_product", "hide_product", "update_homepage_heading"}
+NEEDS_CONFIRM = {"update_product_price", "delete_product", "hide_product", "update_homepage_heading",
+                 "create_product"}  # create waits so the user can attach a product photo first
+
+IMAGE_TYPES = {"image/png": ".png", "image/jpeg": ".jpg", "image/webp": ".webp", "image/gif": ".gif"}
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+class AmbiguousProductError(ShopifyError):
+    """Several products match. Carries the candidates so the UI can ask the user to pick one."""
+
+    def __init__(self, message, candidates):
+        super().__init__(message)
+        self.candidates = candidates
 
 PRODUCT_FIELDS = """
-  id title handle status descriptionHtml onlineStoreUrl
+  id title handle status descriptionHtml onlineStoreUrl createdAt
+  featuredMedia { preview { image { url } } }
   seo { title description }
   variants(first: 100) { nodes { id title price sku } }
 """
@@ -51,6 +66,13 @@ class Planner:
         return f"{symbol}{value:,.0f}" if value == int(value) else f"{symbol}{value:,.2f}"
 
     def find_product(self, target):
+        if target.get("id"):  # the user picked one product from the chooser
+            data = self.c.graphql(f"""query($id: ID!) {{ product(id: $id) {{ {PRODUCT_FIELDS} }} }}""",
+                                  {"id": target["id"]})
+            if not data.get("product"):
+                raise ShopifyError("That product no longer exists. Send the prompt again.")
+            return data["product"]
+
         if target.get("sku"):
             sku = target["sku"]
             data = self.c.graphql(
@@ -61,7 +83,11 @@ class Planner:
             nodes = [n for n in data["productVariants"]["nodes"] if (n.get("sku") or "").lower() == sku.lower()]
             if not nodes:
                 raise ShopifyError(f"No product has the SKU '{sku}'.")
-            return nodes[0]["product"]
+            products = list({n["product"]["id"]: n["product"] for n in nodes}.values())
+            if len(products) > 1:
+                raise AmbiguousProductError(f"{len(products)} products share the SKU '{sku}'. Which one do you mean?",
+                                            [self.candidate(p) for p in products])
+            return products[0]
 
         title = target["title"]
         safe = title.replace('"', '\\"')
@@ -74,14 +100,31 @@ class Planner:
         if len(exact) == 1:
             return exact[0]
         if len(exact) > 1:
-            raise ShopifyError(f"{len(exact)} products are called '{title}'. Use the SKU instead.")
+            raise AmbiguousProductError(f"{len(exact)} products are called '{title}'. Which one do you mean?",
+                                        [self.candidate(p) for p in exact])
         if len(nodes) == 1:
             return nodes[0]
+        if len(nodes) > 1:  # no exact match but several close ones, e.g. "Immunity Booster" vs "... Kit"
+            raise AmbiguousProductError(f"No product is called exactly '{title}', but these are close. Pick one:",
+                                        [self.candidate(p) for p in nodes])
         # Nothing exact: suggest the closest titles in the store.
         all_titles = self._all_product_titles()
         close = difflib.get_close_matches(title, all_titles, n=3, cutoff=0.5)
         hint = f" Did you mean: {', '.join(repr(t) for t in close)}?" if close else ""
         raise ShopifyError(f"I couldn't find a product called '{title}'.{hint}")
+
+    def candidate(self, prod):
+        """Short summary of a product for the 'which one?' chooser."""
+        variants = prod.get("variants", {}).get("nodes", [])
+        prices = sorted({float(v["price"]) for v in variants})
+        price = self.money(prices[0]) if len(prices) == 1 else (
+            f"{self.money(prices[0])}–{self.money(prices[-1])}" if prices else "—")
+        skus = [v["sku"] for v in variants if v.get("sku")]
+        image = (((prod.get("featuredMedia") or {}).get("preview") or {}).get("image") or {}).get("url")
+        return {"id": prod["id"], "title": prod["title"], "price": price,
+                "sku": ", ".join(skus) or None, "status": prod.get("status", "").title(),
+                "created": prod.get("createdAt") or "", "image": image,
+                "admin": self.c.admin_url("products", prod["id"])}
 
     def _all_product_titles(self):
         data = self.c.graphql("{ products(first: 100) { nodes { title } } }")
@@ -283,6 +326,7 @@ class Planner:
         return {
             "summary": f"Create a new product '{p['title']}'",
             "changes": changes,
+            "accepts_image": True,
             "op": {"type": "product_create", "title": p["title"], "price": p.get("price"),
                    "descriptionHtml": text_to_html(p.get("description", "")), "status": status},
             "undo": None,  # filled in after creation (delete the new product)
@@ -415,11 +459,16 @@ class Planner:
             return "Price updated.", {}, None
 
         if kind == "product_create":
+            media = []
+            if op.get("image"):
+                img = op["image"]
+                media = [{"originalSource": self.upload_image(img["data"], img["filename"], img["mime"]),
+                          "mediaContentType": "IMAGE", "alt": op["title"]}]
             res = self.c.mutate("""
-              mutation($p: ProductCreateInput!) { productCreate(product: $p) {
+              mutation($p: ProductCreateInput!, $m: [CreateMediaInput!]) { productCreate(product: $p, media: $m) {
                 product { id handle variants(first: 1) { nodes { id } } } userErrors { field message } } }""",
                 {"p": {"title": op["title"], "descriptionHtml": op.get("descriptionHtml") or "",
-                       "status": op.get("status", "ACTIVE")}},
+                       "status": op.get("status", "ACTIVE")}, "m": media},
                 "productCreate")
             prod = res["product"]
             if op.get("price"):
@@ -432,6 +481,7 @@ class Planner:
             note = self._publish_online_store(prod["id"]) if op.get("status", "ACTIVE") == "ACTIVE" else ""
             links = {"Admin": self.c.admin_url("products", prod["id"]),
                      "Storefront": self.c.storefront_url(f"/products/{prod['handle']}")}
+            note = (" Photo uploaded." if media else "") + note
             return "Product created." + note, links, {"type": "product_delete", "product_id": prod["id"]}
 
         if kind == "product_delete":
@@ -449,6 +499,28 @@ class Planner:
             return "Page updated.", {}, None
 
         raise ShopifyError(f"Unknown operation type: {kind}")
+
+    def upload_image(self, data, filename, mime):
+        """Upload image bytes to Shopify's staged storage; returns a URL usable as product media."""
+        if mime not in IMAGE_TYPES:
+            raise ShopifyError("Only PNG, JPG, WEBP or GIF images are supported.")
+        if len(data) > MAX_IMAGE_BYTES:
+            raise ShopifyError("The photo is larger than 10 MB. Please choose a smaller one.")
+        res = self.c.mutate("""
+          mutation($input: [StagedUploadInput!]!) { stagedUploadsCreate(input: $input) {
+            stagedTargets { url resourceUrl parameters { name value } } userErrors { field message } } }""",
+            {"input": [{"resource": "IMAGE", "filename": filename, "mimeType": mime,
+                        "fileSize": str(len(data)), "httpMethod": "POST"}]},
+            "stagedUploadsCreate")
+        target = res["stagedTargets"][0]
+        form = {prm["name"]: prm["value"] for prm in target["parameters"]}
+        try:
+            resp = requests.post(target["url"], data=form, files={"file": (filename, data, mime)}, timeout=60)
+        except requests.RequestException as exc:
+            raise ShopifyError(f"Photo upload failed (network): {exc.__class__.__name__}")
+        if resp.status_code not in (200, 201, 204):
+            raise ShopifyError(f"Photo upload failed ({resp.status_code}).")
+        return target["resourceUrl"]
 
     def _publish_online_store(self, product_id):
         """Make sure the product is published to the Online Store sales channel."""
